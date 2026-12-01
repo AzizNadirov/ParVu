@@ -22,7 +22,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use parvu_ai::{Agent, AgentEvent, Message, Provider, ProviderConfig, Secret, ToolBackend, ToolOutput, ToolSpec};
+use parvu_ai::{Agent, AgentEvent, AiError, Message, Provider, ProviderConfig, Secret, ToolBackend, ToolOutput, ToolSpec};
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation};
 use serde::{Deserialize, Serialize};
@@ -54,7 +54,11 @@ pub fn providers_path() -> PathBuf {
 }
 
 pub fn load_providers() -> ProvidersFile {
-    std::fs::read_to_string(providers_path())
+    load_providers_from(&providers_path())
+}
+
+fn load_providers_from(path: &std::path::Path) -> ProvidersFile {
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
@@ -247,7 +251,11 @@ fn provider(id: &str) -> ApiResult<Provider> {
 #[tauri::command(rename_all = "snake_case")]
 pub async fn ai_test_provider(id: String) -> ApiResult<String> {
     let p = provider(&id)?;
-    p.test().await.map_err(|e| ApiError::new("ai", e.to_string()))
+    p.test().await.map_err(|e| {
+        // The dialog explains a long wait in the user's language.
+        let kind = if matches!(e, AiError::WaitTooLong { .. }) { "ai_wait_too_long" } else { "ai" };
+        ApiError::new(kind, parvu_ai::redact::redact(&e.to_string()))
+    })
 }
 
 // ---------------------------------------------------------------- tools
@@ -399,8 +407,29 @@ struct RunEvent {
 struct RunFinished {
     run_id: u64,
     tab_id: Option<u64>,
+    /// The error's details, in English.
     error: Option<String>,
+    /// What the panel explains in the user's language, for errors it knows.
+    error_code: Option<ErrorCode>,
     cancelled: bool,
+}
+
+/// Errors the panel explains itself (`error` then shows as details).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ErrorCode {
+    /// The provider asked to wait longer than ParVu waits (a quota).
+    WaitTooLong { provider: String, seconds: u64 },
+    /// Still rate limited after the retries.
+    RateLimited { provider: String },
+}
+
+fn error_code(e: &AiError) -> Option<ErrorCode> {
+    match e {
+        AiError::WaitTooLong { provider, wait, .. } => Some(ErrorCode::WaitTooLong { provider: provider.clone(), seconds: wait.as_secs() }),
+        AiError::RateLimited { provider, .. } => Some(ErrorCode::RateLimited { provider: provider.clone() }),
+        _ => None,
+    }
 }
 
 /// Ask the assistant about the window's tables; returns the run id. Events
@@ -430,12 +459,12 @@ pub async fn ai_ask(
         let emit_event = |event: AgentEvent| {
             let _ = app2.emit_to(label.as_str(), "ai-event", RunEvent { run_id, tab_id, event });
         };
-        let result: Result<(), String> = async {
-            let tools = McpTools::connect(&app2, &label).await?;
+        let result: Result<(), (String, Option<ErrorCode>)> = async {
+            let tools = McpTools::connect(&app2, &label).await.map_err(|e| (e, None))?;
             let context = context_for(&app2, &label, tab_id);
             let agent = Agent { provider: &provider, tools: &tools, system: SYSTEM_PROMPT.into(), max_tool_calls: MAX_TOOL_CALLS };
             let msg = Message::user_text(format!("{context}\n{}", question.trim()));
-            agent.ask(&mut history, msg, &emit_event).await.map_err(|e| e.to_string())?;
+            agent.ask(&mut history, msg, &emit_event).await.map_err(|e| (e.to_string(), error_code(&e)))?;
             let _ = tools.client.cancel().await;
             Ok(())
         }
@@ -445,11 +474,14 @@ pub async fn ai_ask(
             lock(&st.assistant.chats).insert(key, history);
         }
         lock(&st.assistant.runs).remove(&run_id);
-        let error = result.err().map(|e| parvu_ai::redact::redact(&e));
+        let (error, error_code) = match result {
+            Ok(()) => (None, None),
+            Err((e, code)) => (Some(parvu_ai::redact::redact(&e)), code),
+        };
         if let Some(e) = &error {
             tracing::warn!("AI assistant: {e}");
         }
-        let _ = app2.emit_to(label.as_str(), "ai-finished", RunFinished { run_id, tab_id, error, cancelled: false });
+        let _ = app2.emit_to(label.as_str(), "ai-finished", RunFinished { run_id, tab_id, error, error_code, cancelled: false });
     });
     lock(&state.assistant.runs).insert(run_id, task);
     Ok(run_id)
@@ -462,7 +494,7 @@ pub fn ai_cancel(app: AppHandle, window: WebviewWindow, run_id: u64, tab_id: Opt
     let task = lock(&state.assistant.runs).remove(&run_id);
     let Some(task) = task else { return false };
     task.abort();
-    let _ = window.emit_to(window.label(), "ai-finished", RunFinished { run_id, tab_id, error: None, cancelled: true });
+    let _ = window.emit_to(window.label(), "ai-finished", RunFinished { run_id, tab_id, error: None, error_code: None, cancelled: true });
     true
 }
 
@@ -571,6 +603,62 @@ pub async fn ai_delete_saved_chats(app: AppHandle) -> ApiResult<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn existing_providers_files_read_and_save_unchanged() {
+        // A providers.json as ParVu wrote it before the pacing fields.
+        let old = r#"{
+  "providers": [
+    {
+      "id": "anthropic",
+      "kind": "anthropic",
+      "display_name": "Anthropic",
+      "model": "claude-opus-5-5",
+      "base_url": null,
+      "key_env": "ANTHROPIC_API_KEY",
+      "max_output_tokens": 16000,
+      "effort": "medium",
+      "server_fallback": true,
+      "request_timeout_s": 300
+    },
+    {
+      "id": "gemini",
+      "kind": "open_ai_compatible",
+      "display_name": "Google Gemini",
+      "model": "gemini-3.5-flash",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "key_env": "GEMINI_API_KEY",
+      "max_output_tokens": 16000,
+      "effort": "medium",
+      "server_fallback": false,
+      "request_timeout_s": 300
+    }
+  ],
+  "default": "gemini"
+}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        std::fs::write(&path, old).unwrap();
+        let f = super::load_providers_from(&path);
+        assert_eq!(f.default.as_deref(), Some("gemini"));
+        assert!(f.providers.iter().all(|p| p.requests_per_minute.is_none() && p.context_tokens.is_none()));
+        assert_eq!(serde_json::to_string_pretty(&f).unwrap(), old, "saving again writes the same file");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old, "reading never writes");
+    }
+
+    #[test]
+    fn rate_limit_errors_get_a_code_for_the_panel() {
+        use parvu_ai::AiError;
+        let long = AiError::WaitTooLong { provider: "Gemini".into(), wait: std::time::Duration::from_secs(3600), message: "quota".into() };
+        assert_eq!(super::error_code(&long), Some(super::ErrorCode::WaitTooLong { provider: "Gemini".into(), seconds: 3600 }));
+        let limited = AiError::RateLimited { provider: "Groq".into(), message: "slow down".into(), retry_after: None };
+        assert_eq!(super::error_code(&limited), Some(super::ErrorCode::RateLimited { provider: "Groq".into() }));
+        assert_eq!(super::error_code(&AiError::Config("x".into())), None);
+        assert_eq!(
+            serde_json::to_value(super::ErrorCode::WaitTooLong { provider: "G".into(), seconds: 5 }).unwrap(),
+            serde_json::json!({"type": "wait_too_long", "provider": "G", "seconds": 5})
+        );
+    }
+
     #[test]
     fn saving_is_off_writes_nothing() {
         use crate::chat_store::{ChatStore, SavedChat};

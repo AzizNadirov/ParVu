@@ -24,12 +24,20 @@ struct Fake {
 }
 
 async fn fake(responses: Vec<(u16, String)>) -> Fake {
+    fake_with(responses.into_iter().map(|(s, b)| (s, Vec::new(), b)).collect()).await
+}
+
+/// A scripted response: status, extra headers, body.
+type Scripted = (u16, Vec<(&'static str, String)>, String);
+
+/// Like [`fake`], with extra response headers.
+async fn fake_with(responses: Vec<Scripted>) -> Fake {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     tokio::spawn(async move {
-        for (status, body) in responses {
+        for (status, extra, body) in responses {
             let (mut s, _) = listener.accept().await.unwrap();
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
@@ -58,8 +66,9 @@ async fn fake(responses: Vec<(u16, String)>) -> Fake {
             let body_json: Value = serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or(Value::Null);
             log.lock().unwrap().push((headers, body_json));
             let ctype = if status == 200 { "text/event-stream" } else { "application/json" };
+            let extra: String = extra.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
             let resp = format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} X\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\n{extra}connection: close\r\n\r\n{body}",
                 body.len()
             );
             s.write_all(resp.as_bytes()).await.unwrap();
@@ -369,4 +378,207 @@ fn secrets_never_print() {
     let mut ollama = ProviderConfig::ollama("o", "m");
     ollama.base_url = None;
     assert!(Provider::new(ollama, None).is_err(), "OpenAI-compatible needs a base URL");
+}
+
+// ---------------------------------------------------------------- rate limits, pacing, budget
+
+use parvu_ai::pace::{Pacer, SystemClock};
+use parvu_ai::{AiError, WaitReason};
+use std::time::{Duration, Instant};
+
+/// An OpenAI-format stream of `chunks`.
+fn oai(chunks: &[Value]) -> String {
+    chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>() + "data: [DONE]\n\n"
+}
+
+fn oai_answer(text: &str) -> String {
+    oai(&[
+        json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": text}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+    ])
+}
+
+fn oai_tool_call(id: &str) -> String {
+    oai(&[
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": id, "type": "function", "function": {"name": "query", "arguments": "{\"sql\":\"SELECT 1\"}"}}]}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+    ])
+}
+
+fn compatible(url: &str, id: &str) -> Provider {
+    Provider::new(ProviderConfig::ollama(id, "some-model"), None).unwrap().with_base_url(format!("{url}/v1"))
+}
+
+const LIMITED: &str = r#"{"error": {"message": "Rate limit reached", "type": "rate_limit"}}"#;
+
+async fn ask_once(p: &Provider) -> (parvu_ai::Result<parvu_ai::Turn>, Vec<parvu_ai::Wait>) {
+    let waits = Mutex::new(Vec::new());
+    let msgs = [Message::user_text("q")];
+    let r = p.send_with(&Request { system: "s", messages: &msgs, tools: &[] }, &|_| {}, &|w| waits.lock().unwrap().push(w)).await;
+    (r, waits.into_inner().unwrap())
+}
+
+#[tokio::test]
+async fn a_429_waits_as_retry_after_says_then_retries() {
+    let f = fake_with(vec![
+        (429, vec![("retry-after", "1".into())], LIMITED.into()),
+        (200, vec![], oai_answer("done")),
+    ])
+    .await;
+    let start = Instant::now();
+    let (r, waits) = ask_once(&compatible(&f.url, "ra")).await;
+    assert_eq!(r.unwrap().content[0], Block::Text { text: "done".into() });
+    assert!(start.elapsed() >= Duration::from_millis(950), "waited Retry-After");
+    assert_eq!(waits.len(), 1);
+    assert_eq!((waits[0].seconds, &waits[0].reason), (1, &WaitReason::RateLimited { attempt: 1, of: 3 }));
+    assert_eq!(f.seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_gemini_retry_info_body_sets_the_wait() {
+    // Gemini's OpenAI endpoint: a google.rpc.Status, wrapped in an array.
+    let body = json!([{"error": {"code": 429, "message": "You exceeded your current quota", "status": "RESOURCE_EXHAUSTED",
+        "details": [
+            {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": []},
+            {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "0.2s"}
+        ]}}]);
+    let f = fake_with(vec![(429, vec![], body.to_string()), (200, vec![], oai_answer("ok"))]).await;
+    let (r, waits) = ask_once(&compatible(&f.url, "gem")).await;
+    assert!(r.is_ok());
+    assert_eq!(waits[0].seconds, 1, "0.2 s, rounded up for the countdown");
+    assert_eq!(parvu_ai::provider::retry_delay(&body.to_string()), Some(Duration::from_millis(200)));
+    let plain = json!({"error": {"code": 429, "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "37s"}]}});
+    assert_eq!(parvu_ai::provider::retry_delay(&plain.to_string()), Some(Duration::from_secs(37)));
+    assert_eq!(parvu_ai::provider::retry_delay(LIMITED), None);
+}
+
+#[tokio::test]
+async fn a_long_wait_fails_at_once() {
+    let f = fake_with(vec![(429, vec![("retry-after", "2657639".into())], LIMITED.into())]).await;
+    let start = Instant::now();
+    let (r, waits) = ask_once(&compatible(&f.url, "long")).await;
+    let Err(AiError::WaitTooLong { wait, message, .. }) = r else { panic!("{r:?}") };
+    assert_eq!(wait, Duration::from_secs(2_657_639));
+    assert_eq!(message, "Rate limit reached");
+    assert!(waits.is_empty() && start.elapsed() < Duration::from_secs(5));
+    assert_eq!(f.seen.lock().unwrap().len(), 1, "no retry");
+}
+
+#[tokio::test]
+async fn rate_limit_retries_stop_after_three() {
+    let limited = || (429, vec![], LIMITED.to_string());
+    let f = fake_with(vec![limited(), limited(), limited(), limited()]).await;
+    // No Retry-After: 10, 20, 40 ms here (10, 20, 40 s in the app).
+    let p = compatible(&f.url, "three").with_retry_base(Duration::from_millis(10));
+    let (r, waits) = ask_once(&p).await;
+    assert!(matches!(r, Err(AiError::RateLimited { retry_after: None, .. })), "{r:?}");
+    let attempts: Vec<_> = waits.iter().map(|w| w.reason.clone()).collect();
+    assert_eq!(attempts, (1..=3).map(|attempt| WaitReason::RateLimited { attempt, of: 3 }).collect::<Vec<_>>());
+    assert_eq!(f.seen.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn paced_requests_wait_for_their_slot() {
+    let f = fake(vec![(200, oai_tool_call("c1")), (200, oai_answer("15"))]).await;
+    let pacer = Pacer::with_clock(Duration::from_millis(400), Arc::new(SystemClock));
+    let p = compatible(&f.url, "paced").with_pacer(pacer);
+    let tools = Tools(Mutex::new(Vec::new()));
+    let agent = Agent { provider: &p, tools: &tools, system: "s".into(), max_tool_calls: 5 };
+    let events = Mutex::new(Vec::new());
+    let start = Instant::now();
+    let mut history = Vec::new();
+    agent.ask(&mut history, Message::user_text("total?"), &|e| events.lock().unwrap().push(e)).await.unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(390), "the second request waited");
+    let ev = events.into_inner().unwrap();
+    let waits: Vec<_> = ev.iter().filter(|e| matches!(e, AgentEvent::Wait { .. })).collect();
+    assert_eq!(waits, [&AgentEvent::Wait { seconds: 1, reason: WaitReason::Pace }], "one wait, before the second request");
+    assert_eq!(history.last().unwrap().text(), "15");
+}
+
+#[tokio::test]
+async fn stop_during_the_wait_gives_the_slot_back() {
+    let f = fake(vec![(200, oai_answer("first"))]).await;
+    let pacer = Pacer::with_clock(Duration::from_secs(30), Arc::new(SystemClock));
+    let p = Arc::new(compatible(&f.url, "stop").with_pacer(pacer.clone()));
+    // The previous question's request.
+    assert!(ask_once(&p).await.0.is_ok());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let p2 = p.clone();
+    let task = tokio::spawn(async move {
+        let msgs = [Message::user_text("next")];
+        let req = Request { system: "s", messages: &msgs, tools: &[] };
+        let _ = p2.send_with(&req, &|_| {}, &move |w| drop(tx.send(w))).await;
+    });
+    let w = rx.recv().await.unwrap();
+    assert_eq!(w.reason, WaitReason::Pace);
+    assert!((29..=30).contains(&w.seconds));
+    task.abort(); // Stop
+    let _ = task.await;
+    let next = pacer.book();
+    assert!(next.wait() <= Duration::from_secs(30), "the cancelled slot was released: {:?}", next.wait());
+    assert_eq!(f.seen.lock().unwrap().len(), 1, "the stopped request never went out");
+}
+
+#[tokio::test]
+async fn openai_reasoning_shows_as_thinking_and_channel_tokens_are_removed() {
+    let body = oai(&[
+        json!({"choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": "Sum the column."}}]}),
+        json!({"choices": [{"index": 0, "delta": {"reasoning": "Then answer."}}]}),
+        json!({"choices": [{"index": 0, "delta": {"content": "<|start|>assistant<|chan"}}]}),
+        json!({"choices": [{"index": 0, "delta": {"content": "nel|>final<|message|>The sum is 6."}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+        json!({"choices": [], "usage": {"prompt_tokens": 70, "completion_tokens": 30, "completion_tokens_details": {"reasoning_tokens": 20}}}),
+    ]);
+    let f = fake(vec![(200, body)]).await;
+    let p = compatible(&f.url, "oss");
+    let deltas = Mutex::new(Vec::new());
+    let msgs = [Message::user_text("sum?")];
+    let t = p.send(&Request { system: "s", messages: &msgs, tools: &[] }, &|d| deltas.lock().unwrap().push(d)).await.unwrap();
+    assert_eq!(t.content, [Block::Text { text: "The sum is 6.".into() }]);
+    assert_eq!(t.usage.output_tokens, 30);
+    let d = deltas.into_inner().unwrap();
+    assert_eq!(d[0], Delta::Thinking { text: "Sum the column.".into() });
+    assert_eq!(d[1], Delta::Thinking { text: "Then answer.".into() });
+    let shown: String = d.iter().filter_map(|x| if let Delta::Text { text } = x { Some(text.as_str()) } else { None }).collect();
+    assert_eq!(shown, "The sum is 6.");
+}
+
+#[tokio::test]
+async fn older_questions_are_left_out_to_fit_the_context() {
+    let f = fake(vec![(200, oai_answer("fits"))]).await;
+    let mut cfg = ProviderConfig::ollama("small", "some-model");
+    cfg.context_tokens = Some(4_000);
+    cfg.max_output_tokens = 1_000;
+    let p = Provider::new(cfg, None).unwrap().with_base_url(format!("{}/v1", f.url));
+    let big = "x".repeat(12_000);
+    let mut history = vec![
+        Message::user_text("old question"),
+        Message { role: Role::Assistant, content: vec![Block::ToolUse { id: "o1".into(), name: "query".into(), input: json!({}), invalid: None, extra: None }] },
+        Message { role: Role::User, content: vec![Block::ToolResult { tool_use_id: "o1".into(), content: big, is_error: false }] },
+        Message { role: Role::Assistant, content: vec![Block::Text { text: "old answer".into() }] },
+    ];
+    let tools = Tools(Mutex::new(Vec::new()));
+    let agent = Agent { provider: &p, tools: &tools, system: "s".into(), max_tool_calls: 5 };
+    let events = Mutex::new(Vec::new());
+    agent.ask(&mut history, Message::user_text("new question"), &|e| events.lock().unwrap().push(e)).await.unwrap();
+    assert!(events.into_inner().unwrap().contains(&AgentEvent::Trimmed));
+    let sent = f.seen.lock().unwrap()[0].1.clone();
+    let roles: Vec<_> = sent["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap().to_string()).collect();
+    assert_eq!(roles, ["system", "user"], "the old question went whole, with its tool call and result");
+    assert_eq!(history[0], Message::user_text("new question"));
+}
+
+#[test]
+fn new_config_fields_are_optional_and_not_written_when_empty() {
+    let old = r#"{"id":"g","kind":"open_ai_compatible","display_name":"G","model":"m","base_url":"http://x/v1","key_env":null,"max_output_tokens":16000,"effort":"medium","server_fallback":false,"request_timeout_s":300}"#;
+    let cfg: ProviderConfig = serde_json::from_str(old).unwrap();
+    assert_eq!((cfg.requests_per_minute, cfg.context_tokens), (None, None));
+    assert_eq!(serde_json::to_string(&cfg).unwrap(), old, "an old config saves byte for byte");
+    let mut paced = cfg.clone();
+    paced.requests_per_minute = Some(10);
+    assert!(serde_json::to_string(&paced).unwrap().contains("\"requests_per_minute\":10"));
+    assert_eq!(ProviderConfig::ollama("o", "gemini-3.5-flash-lite").context_window(), Some(1_000_000));
+    assert_eq!(ProviderConfig::ollama("o", "openai/gpt-oss-120b").context_window(), Some(131_072));
+    assert_eq!(ProviderConfig::ollama("o", "llama3.1").input_budget(), None, "unknown: no trimming");
+    assert_eq!(ProviderConfig::anthropic("a").input_budget(), Some(184_000));
 }

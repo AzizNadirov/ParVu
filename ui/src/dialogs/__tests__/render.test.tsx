@@ -7,6 +7,9 @@ import type { Bootstrap, Settings } from "../../lib/api";
 import type { Ui } from "../../lib/ui";
 import { UiContext } from "../../lib/ui";
 
+/** What ai_test_provider throws (null: it answers). */
+let aiTestError: unknown = null;
+
 const invoke = vi.fn(async (cmd: string, _args?: Record<string, unknown>): Promise<unknown> => {
   switch (cmd) {
     case "list_themes":
@@ -25,6 +28,7 @@ const invoke = vi.fn(async (cmd: string, _args?: Record<string, unknown>): Promi
     case "ai_save_provider":
       return { providers: cmd === "ai_save_provider" ? [{ config: (_args as { config: unknown }).config, key_source: "keychain", is_default: true }] : [], keychain: true };
     case "ai_test_provider":
+      if (aiTestError) throw aiTestError;
       return "claude-opus-5-5";
     case "chart_data":
       return {
@@ -63,7 +67,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: (cmd: string, args?: Record<str
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ listen: async () => () => undefined }) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(), openPath: vi.fn() }));
+vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(async () => undefined), openPath: vi.fn() }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn(async () => undefined) }));
 
 import * as D from "../index";
@@ -532,6 +536,74 @@ describe("spreadsheet dialogs", () => {
     fireEvent.click(screen.getByText("btn.close"));
     await expect(p).resolves.toBeUndefined();
   });
+
+  it("the free Gemini preset: get a key, paste it, save and test", async () => {
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    invoke.mockClear();
+    const ui = makeUi();
+    // Opened from the panel's "Set up a free Gemini key".
+    const p = D.openAiProviders(ui, "gemini-free");
+    await flush();
+    expect(screen.getByText("ai.providers.gemini_no_card")).toBeTruthy();
+    expect(screen.getByText("ai.providers.gemini_privacy")).toBeTruthy();
+    const keyBox = document.querySelector('input[type="password"]') as HTMLInputElement;
+    expect(keyBox.placeholder).toBe("ai.providers.paste_key");
+    fireEvent.click(screen.getByText("ai.providers.get_free_key"));
+    expect(openUrl).toHaveBeenCalledWith("https://aistudio.google.com/app/apikey");
+    fireEvent.change(keyBox, { target: { value: "AIzaFakeKeyForTests123" } });
+    fireEvent.click(screen.getByText("ai.providers.save_test"));
+    await flush();
+    await flush();
+    const save = invoke.mock.calls.find(([c]) => c === "ai_save_provider")!;
+    const sent = (save[1] as { config: Record<string, unknown> }).config;
+    expect(save[1]).toMatchObject({ key: "AIzaFakeKeyForTests123" });
+    expect(sent).toMatchObject({
+      id: "gemini-free",
+      kind: "open_ai_compatible",
+      base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+      model: "gemini-3.5-flash-lite",
+      display_name: "ai.preset.gemini_free",
+    });
+    expect("requests_per_minute" in sent || "context_tokens" in sent).toBe(false);
+    expect(invoke).toHaveBeenCalledWith("ai_test_provider", { id: "gemini-free" });
+    fireEvent.click(screen.getByText("btn.close"));
+    await expect(p).resolves.toBeUndefined();
+  });
+
+  it("advanced fields: requests per minute and context size", async () => {
+    invoke.mockClear();
+    const ui = makeUi();
+    const p = D.openAiProviders(ui, "ollama");
+    await flush();
+    fireEvent.change(screen.getByPlaceholderText("ai.providers.model_placeholder"), { target: { value: "llama3.1" } });
+    fireEvent.change(screen.getByLabelText("ai.providers.rpm"), { target: { value: "0" } });
+    expect(screen.getByText("ai.providers.bad_rpm")).toBeTruthy();
+    expect((screen.getByText("btn.save") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("ai.providers.rpm"), { target: { value: "15" } });
+    fireEvent.change(screen.getByLabelText("ai.providers.context"), { target: { value: "32000" } });
+    fireEvent.click(screen.getByText("btn.save"));
+    await flush();
+    const save = invoke.mock.calls.find(([c]) => c === "ai_save_provider")!;
+    expect(save[1]).toMatchObject({ config: { id: "ollama", requests_per_minute: 15, context_tokens: 32000 } });
+    fireEvent.click(screen.getByText("btn.close"));
+    await expect(p).resolves.toBeUndefined();
+  });
+
+  it("a test that hits a long wait is explained", async () => {
+    const ui = makeUi();
+    const p = D.openAiProviders(ui, "ollama");
+    await flush();
+    fireEvent.change(screen.getByPlaceholderText("ai.providers.model_placeholder"), { target: { value: "m" } });
+    aiTestError = { kind: "ai_wait_too_long", message: "Ollama asks to wait 86400 s before the next request: quota" };
+    fireEvent.click(screen.getByText("ai.providers.save_test"));
+    await flush();
+    await flush();
+    expect(screen.getByText("ai.providers.test_wait_too_long")).toBeTruthy();
+    expect(screen.getByText(/asks to wait 86400 s/)).toBeTruthy();
+    aiTestError = null;
+    fireEvent.click(screen.getByText("btn.close"));
+    await expect(p).resolves.toBeUndefined();
+  });
 });
 
 
@@ -708,6 +780,7 @@ describe("AI assistant", () => {
     const p = D.openAiProviders(ui);
     await flush();
     expect(screen.getByText("ai.providers.none")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("ai.providers.kind"), { target: { value: "anthropic" } });
     fireEvent.click(screen.getByText("ai.providers.add"));
     await flush();
     fireEvent.change(document.querySelector('input[type="password"]')!, { target: { value: "sk-ant-test-123456789" } });
@@ -718,6 +791,74 @@ describe("AI assistant", () => {
     expect(save[1]).toMatchObject({ key: "sk-ant-test-123456789", make_default: false, config: { id: "anthropic", kind: "anthropic", model: "claude-opus-5-5" } });
     expect(invoke).toHaveBeenCalledWith("ai_test_provider", { id: "anthropic" });
     expect(screen.getByText('ai.providers.test_ok{"model":"claude-opus-5-5"}')).toBeTruthy();
+    fireEvent.click(screen.getByText("btn.close"));
+    await expect(p).resolves.toBeUndefined();
+  });
+
+  it("the free Gemini preset: get a key, paste it, save and test", async () => {
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    invoke.mockClear();
+    const ui = makeUi();
+    // Opened from the panel's "Set up a free Gemini key".
+    const p = D.openAiProviders(ui, "gemini-free");
+    await flush();
+    expect(screen.getByText("ai.providers.gemini_no_card")).toBeTruthy();
+    expect(screen.getByText("ai.providers.gemini_privacy")).toBeTruthy();
+    const keyBox = document.querySelector('input[type="password"]') as HTMLInputElement;
+    expect(keyBox.placeholder).toBe("ai.providers.paste_key");
+    fireEvent.click(screen.getByText("ai.providers.get_free_key"));
+    expect(openUrl).toHaveBeenCalledWith("https://aistudio.google.com/app/apikey");
+    fireEvent.change(keyBox, { target: { value: "AIzaFakeKeyForTests123" } });
+    fireEvent.click(screen.getByText("ai.providers.save_test"));
+    await flush();
+    await flush();
+    const save = invoke.mock.calls.find(([c]) => c === "ai_save_provider")!;
+    const sent = (save[1] as { config: Record<string, unknown> }).config;
+    expect(save[1]).toMatchObject({ key: "AIzaFakeKeyForTests123" });
+    expect(sent).toMatchObject({
+      id: "gemini-free",
+      kind: "open_ai_compatible",
+      base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+      model: "gemini-3.5-flash-lite",
+      display_name: "ai.preset.gemini_free",
+    });
+    expect("requests_per_minute" in sent || "context_tokens" in sent).toBe(false);
+    expect(invoke).toHaveBeenCalledWith("ai_test_provider", { id: "gemini-free" });
+    fireEvent.click(screen.getByText("btn.close"));
+    await expect(p).resolves.toBeUndefined();
+  });
+
+  it("advanced fields: requests per minute and context size", async () => {
+    invoke.mockClear();
+    const ui = makeUi();
+    const p = D.openAiProviders(ui, "ollama");
+    await flush();
+    fireEvent.change(screen.getByPlaceholderText("ai.providers.model_placeholder"), { target: { value: "llama3.1" } });
+    fireEvent.change(screen.getByLabelText("ai.providers.rpm"), { target: { value: "0" } });
+    expect(screen.getByText("ai.providers.bad_rpm")).toBeTruthy();
+    expect((screen.getByText("btn.save") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("ai.providers.rpm"), { target: { value: "15" } });
+    fireEvent.change(screen.getByLabelText("ai.providers.context"), { target: { value: "32000" } });
+    fireEvent.click(screen.getByText("btn.save"));
+    await flush();
+    const save = invoke.mock.calls.find(([c]) => c === "ai_save_provider")!;
+    expect(save[1]).toMatchObject({ config: { id: "ollama", requests_per_minute: 15, context_tokens: 32000 } });
+    fireEvent.click(screen.getByText("btn.close"));
+    await expect(p).resolves.toBeUndefined();
+  });
+
+  it("a test that hits a long wait is explained", async () => {
+    const ui = makeUi();
+    const p = D.openAiProviders(ui, "ollama");
+    await flush();
+    fireEvent.change(screen.getByPlaceholderText("ai.providers.model_placeholder"), { target: { value: "m" } });
+    aiTestError = { kind: "ai_wait_too_long", message: "Ollama asks to wait 86400 s before the next request: quota" };
+    fireEvent.click(screen.getByText("ai.providers.save_test"));
+    await flush();
+    await flush();
+    expect(screen.getByText("ai.providers.test_wait_too_long")).toBeTruthy();
+    expect(screen.getByText(/asks to wait 86400 s/)).toBeTruthy();
+    aiTestError = null;
     fireEvent.click(screen.getByText("btn.close"));
     await expect(p).resolves.toBeUndefined();
   });

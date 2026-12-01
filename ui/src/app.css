@@ -363,6 +363,8 @@ button.ai-action { min-height: 24px; padding: 0 6px; gap: 4px; font-size: 0.9em;
 .ai-answer-actions { justify-content: flex-end; margin-top: -4px; }
 .ai-answer-actions button.icon { width: 26px; height: 26px; min-width: 26px; }
 .ai-typing { width: 28px; height: 8px; border-radius: 4px; background: linear-gradient(90deg, var(--md-primary) 0 30%, transparent 30% 35%, var(--md-primary) 35% 65%, transparent 65% 70%, var(--md-primary) 70%); opacity: 0.5; animation: md-fade 1s ease-in-out infinite alternate; }
+.ai-wait { display: flex; align-items: center; gap: 6px; }
+.ai-error { gap: 2px; }
 .ai-input { padding: 10px 12px 12px; border-top: 1px solid var(--md-outline-variant); gap: 6px; }
 .ai-input textarea { resize: none; width: 100%; }
 
@@ -371,6 +373,9 @@ button.ai-action { min-height: 24px; padding: 0 6px; gap: 4px; font-size: 0.9em;
 .ai-provider-list { min-height: 240px; }
 .ai-provider-list .item { cursor: default; }
 .ai-provider-form { align-content: start; }
+.ai-free-notes { display: flex; flex-direction: column; gap: 4px; }
+.ai-advanced { grid-column: 1 / -1; }
+.ai-advanced > summary { cursor: pointer; color: var(--md-on-surface-variant); margin-bottom: 6px; }
 
 /* Formula bar (above the grid) */
 .formula-bar {

@@ -111,7 +111,7 @@ pub(super) async fn send(p: &Provider, req: &Request<'_>, on_delta: &(dyn Fn(Del
     let mut events = Box::pin(post_sse(p, &url, &headers, &body).await?);
     let protocol = |m: String| AiError::Protocol { provider: p.config.display_name.clone(), message: m };
 
-    let mut text = String::new();
+    let mut text = HarmonyFilter::default();
     let mut calls: BTreeMap<u64, Call> = BTreeMap::new();
     let mut usage = Usage::default();
     let mut model = p.config.model.clone();
@@ -143,11 +143,22 @@ pub(super) async fn send(p: &Provider, req: &Request<'_>, on_delta: &(dyn Fn(Del
         }
         let Some(choice) = v["choices"].get(0) else { continue };
         let d = &choice["delta"];
+        // Reasoning, as vLLM, DeepSeek, Groq and OpenRouter stream it.
+        for field in ["reasoning_content", "reasoning"] {
+            if let Some(s) = d[field].as_str()
+                && !s.is_empty()
+            {
+                on_delta(Delta::Thinking { text: s.to_string() });
+                break;
+            }
+        }
         if let Some(s) = d["content"].as_str()
             && !s.is_empty()
         {
-            text.push_str(s);
-            on_delta(Delta::Text { text: s.to_string() });
+            let clean = text.push(s);
+            if !clean.is_empty() {
+                on_delta(Delta::Text { text: clean });
+            }
         }
         if let Some(tcs) = d["tool_calls"].as_array() {
             for tc in tcs {
@@ -177,8 +188,13 @@ pub(super) async fn send(p: &Provider, req: &Request<'_>, on_delta: &(dyn Fn(Del
         return Err(protocol("the stream ended early".into()));
     }
 
+    let rest = text.finish();
+    if !rest.is_empty() {
+        on_delta(Delta::Text { text: rest });
+    }
+    let text = text.clean;
     let mut content = Vec::new();
-    if !text.is_empty() {
+    if !text.trim().is_empty() {
         content.push(Block::Text { text });
     }
     for (i, c) in calls {
@@ -211,5 +227,112 @@ fn merge(into: &mut Value, piece: &Value) {
             }
         }
         (slot, v) => *slot = v.clone(),
+    }
+}
+
+/// Removes the "harmony" control tokens that some servers leak into
+/// `content` for gpt-oss models (`<|start|>assistant<|channel|>final<|message|>…`).
+/// Text streams through: what may still turn out to be a token is held
+/// back until it can be decided.
+#[derive(Default)]
+pub struct HarmonyFilter {
+    raw: String,
+    /// Bytes of `raw` already turned into clean text.
+    done: usize,
+    /// The clean text so far.
+    pub clean: String,
+}
+
+/// A control token's name: lower-case letters and `_`, short.
+fn token_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+/// Tokens followed by a header (a role or channel name) up to the next token.
+const HEADER_TOKENS: [&str; 3] = ["start", "channel", "constrain"];
+
+impl HarmonyFilter {
+    /// Add streamed text; returns the clean text that can be shown now.
+    pub fn push(&mut self, s: &str) -> String {
+        self.raw.push_str(s);
+        self.advance(false)
+    }
+
+    /// The stream ended: anything held back is decided now.
+    pub fn finish(&mut self) -> String {
+        self.advance(true)
+    }
+
+    fn advance(&mut self, end: bool) -> String {
+        let mut out = String::new();
+        loop {
+            let rest = &self.raw[self.done..];
+            let Some(p) = rest.find("<|") else {
+                // A last '<' may start a token.
+                let keep = if !end && rest.ends_with('<') { rest.len() - 1 } else { rest.len() };
+                out.push_str(&rest[..keep]);
+                self.done += keep;
+                break;
+            };
+            out.push_str(&rest[..p]);
+            self.done += p;
+            let rest = &self.raw[self.done..];
+            let Some(q) = rest[2..].find("|>").map(|q| q + 2) else {
+                if end || rest.len() > 20 {
+                    // Not a token after all.
+                    out.push_str("<|");
+                    self.done += 2;
+                    continue;
+                }
+                break;
+            };
+            let name = &rest[2..q];
+            if !token_name(name) {
+                out.push_str("<|");
+                self.done += 2;
+                continue;
+            }
+            let after = q + 2;
+            if HEADER_TOKENS.contains(&name) {
+                // The header runs to the next token.
+                match rest[after..].find("<|") {
+                    Some(h) => self.done += after + h,
+                    None if end => self.done = self.raw.len(),
+                    None => break,
+                }
+            } else {
+                self.done += after;
+            }
+        }
+        self.clean.push_str(&out);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HarmonyFilter;
+
+    fn run(chunks: &[&str]) -> (String, String) {
+        let mut f = HarmonyFilter::default();
+        let mut streamed: String = chunks.iter().map(|c| f.push(c)).collect();
+        streamed.push_str(&f.finish());
+        (streamed, f.clean)
+    }
+
+    #[test]
+    fn channel_tokens_are_stripped_even_when_split() {
+        assert_eq!(run(&["<|start|>assistant<|channel|>"]).1, "");
+        assert_eq!(run(&["<|channel|>final<|message|>The total is 15."]).1, "The total is 15.");
+        let (streamed, clean) = run(&["Hi <", "|cha", "nnel|>fin", "al<|mess", "age|>there", "<|end|>"]);
+        assert_eq!((streamed.as_str(), clean.as_str()), ("Hi there", "Hi there"));
+    }
+
+    #[test]
+    fn ordinary_text_is_kept() {
+        assert_eq!(run(&["a < b and a <", "= c"]).1, "a < b and a <= c");
+        assert_eq!(run(&["x <|not a token|> y"]).1, "x <|not a token|> y");
+        assert_eq!(run(&["ends with <|"]).1, "ends with <|");
+        assert_eq!(run(&["plain ", "text"]).0, "plain text");
     }
 }

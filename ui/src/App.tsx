@@ -59,7 +59,7 @@ import { DataGrid, isNumericType, type GridHandle } from "./components/DataGrid"
 import { QueryEditor, type EditorMode } from "./components/QueryEditor";
 import { Pagination, StepsPanel, TabBar, Welcome, stepText } from "./components/Panels";
 import { AiPanel, type AiActions } from "./components/AiPanel";
-import { applyEvent, chatToSave, emptyChat, finishRun, restoreChat, startRun, type ChatState } from "./lib/ai";
+import { FREE_PRESET, applyEvent, chatToSave, emptyChat, finishRun, restoreChat, startRun, type ChatState } from "./lib/ai";
 import type { FormatRule } from "./lib/format";
 import {
   SearchPanel,
@@ -2023,8 +2023,8 @@ export function App({ boot }: { boot: Bootstrap }) {
     }
   }, []);
   const toggleAi = useCallback(() => setView({ show_ai_panel: !aiOpen }), [setView, aiOpen]);
-  const manageProviders = async () => {
-    await openAiProviders(ui);
+  const manageProviders = async (preset?: string) => {
+    await openAiProviders(ui, preset);
     await loadAiProviders();
   };
   useEffect(() => {
@@ -2304,7 +2304,7 @@ export function App({ boot }: { boot: Bootstrap }) {
       getCurrentWindow().listen<AiRunFinished>("ai-finished", (e) => {
         if (e.payload.tab_id !== null) chatsToSave.current.add(e.payload.tab_id);
         updateChat(e.payload.tab_id ?? 0, (c) =>
-          c.runId === e.payload.run_id ? finishRun(c, e.payload.error, e.payload.cancelled) : c,
+          c.runId === e.payload.run_id ? finishRun(c, e.payload.error, e.payload.cancelled, e.payload.error_code) : c,
         );
       }),
       listen<number>("mcp-clients", (e) => setAiClients(e.payload)),
@@ -2554,7 +2554,7 @@ export function App({ boot }: { boot: Bootstrap }) {
             onBrowse={() => void browse()}
             onBrowseWithOptions={() => void browseWithOptions()}
             aiReady={(aiProviders?.providers.length ?? 0) > 0}
-            onAiAssistant={() => (aiProviders?.providers.length ? (aiOpen ? undefined : toggleAi()) : void manageProviders())}
+            onAiAssistant={() => (aiProviders?.providers.length ? (aiOpen ? undefined : toggleAi()) : void manageProviders(FREE_PRESET))}
             onConnectAi={() => void openConnectAi(ui)}
             onShortcuts={() => void openShortcutsDialog(ui)}
             onGuide={() => void openExpressionHelp(ui)}
@@ -2788,7 +2788,7 @@ export function App({ boot }: { boot: Bootstrap }) {
             providers={aiProviders}
             providerId={aiProvider}
             onProvider={setAiProvider}
-            onOpenProviders={() => void manageProviders()}
+            onOpenProviders={(preset) => void manageProviders(preset)}
             onConnectClient={() => void openConnectAi(ui)}
             onClose={toggleAi}
             actions={aiActions}

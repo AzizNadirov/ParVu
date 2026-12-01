@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::error::Result;
-use crate::provider::{Provider, Request};
+use crate::provider::{Provider, Request, WaitReason};
 use crate::types::{Block, Delta, Message, Role, Stop, ToolSpec, Usage};
 
 /// A tool's answer: text for the model, and whether it is an error.
@@ -38,6 +38,12 @@ pub enum AgentEvent {
     /// After each model call: its usage and the running cost (None when the
     /// model has no known price).
     Usage { usage: Usage, model: String, cost_usd: Option<f64> },
+    /// Waiting `seconds` before the next request (pacing or a rate limit),
+    /// for a countdown.
+    Wait { seconds: u64, reason: WaitReason },
+    /// Older questions were left out of the request to fit the model's
+    /// context window.
+    Trimmed,
     /// The turn ended; `stop` says how.
     Done { stop: Stop },
 }
@@ -66,9 +72,20 @@ impl Agent<'_> {
         let specs = self.tools.specs();
         let mut calls = 0usize;
         let mut nudged = false;
+        let fixed_chars = self.system.len() + serde_json::to_string(&specs).map(|s| s.len()).unwrap_or(0);
         loop {
+            if let Some(budget) = self.provider.config.input_budget()
+                && crate::history::fit_history(history, fixed_chars, budget)
+            {
+                on_event(AgentEvent::Trimmed);
+            }
             let req = Request { system: &self.system, messages: history, tools: &specs };
-            let turn = self.provider.send(&req, &|d| on_event(AgentEvent::Delta { delta: d })).await?;
+            let turn = self
+                .provider
+                .send_with(&req, &|d| on_event(AgentEvent::Delta { delta: d }), &|w| {
+                    on_event(AgentEvent::Wait { seconds: w.seconds, reason: w.reason })
+                })
+                .await?;
             on_event(AgentEvent::Usage {
                 usage: turn.usage,
                 cost_usd: crate::pricing::cost_usd(&turn.model, &turn.usage),

@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  FREE_PRESET,
+  GEMINI_BASE_URL,
   PROVIDER_PRESETS,
   applyEvent,
+  errorText,
+  parseOptionalCount,
+  presetLabel,
+  presetOf,
+  providerToSave,
+  waitDuration,
+  waitText,
   chatToSave,
   emptyChat,
   finishRun,
@@ -55,7 +64,7 @@ describe("AI assistant logic", () => {
   });
 
   it("provider presets and checks", () => {
-    const anthropic = providerFromPreset(PROVIDER_PRESETS[0], ["anthropic"]);
+    const anthropic = providerFromPreset(PROVIDER_PRESETS.find((p) => p.key === "anthropic")!, ["anthropic"]);
     expect(anthropic).toMatchObject({ id: "anthropic-2", kind: "anthropic", model: "claude-opus-5-5", server_fallback: true });
     expect(providerProblem(anthropic)).toBeNull();
     const ollama = providerFromPreset(PROVIDER_PRESETS.find((p) => p.key === "ollama")!, []);
@@ -63,6 +72,80 @@ describe("AI assistant logic", () => {
     expect(providerProblem(ollama)).toBe("ai.providers.need_model");
     expect(providerProblem({ ...ollama, model: "llama3.1", base_url: "" })).toBe("ai.providers.need_url");
     expect(providerProblem({ ...anthropic, id: "bad id" })).toBe("ai.providers.bad_id");
+  });
+
+  it("the free Gemini preset comes first and fills in everything but the key", () => {
+    const p = PROVIDER_PRESETS[0];
+    expect(p.key).toBe(FREE_PRESET);
+    expect(p).toMatchObject({ free: true, needsKey: true, keyUrl: "https://aistudio.google.com/app/apikey" });
+    const t = (k: string) => `T:${k}`;
+    expect(presetLabel(p, t)).toBe("T:ai.preset.gemini_free");
+    expect(presetLabel(PROVIDER_PRESETS.find((x) => x.key === "openai")!, t)).toBe("OpenAI");
+    const c = providerFromPreset(p, [], presetLabel(p, t));
+    expect(c).toMatchObject({
+      id: "gemini-free",
+      kind: "open_ai_compatible",
+      base_url: GEMINI_BASE_URL,
+      model: "gemini-3.5-flash-lite",
+      key_env: "GEMINI_API_KEY",
+      display_name: "T:ai.preset.gemini_free",
+    });
+    expect(c.requests_per_minute ?? null).toBeNull();
+    expect(providerProblem(c)).toBeNull();
+    // Any Gemini provider gets the free-key help.
+    expect(presetOf({ ...c, id: "g", model: "gemini-3.5-pro" })?.key).toBe(FREE_PRESET);
+    expect(presetOf({ ...c, base_url: "http://localhost:11434/v1" })?.key).toBe("ollama");
+  });
+
+  it("advanced fields: checked, and left out of the file when empty", () => {
+    expect(parseOptionalCount("", 10)).toBeNull();
+    expect(parseOptionalCount(" 2 ", 10)).toBe(2);
+    expect(parseOptionalCount("0", 10)).toBeUndefined();
+    expect(parseOptionalCount("2.5", 10)).toBeUndefined();
+    expect(parseOptionalCount("11", 10)).toBeUndefined();
+    const c = providerFromPreset(PROVIDER_PRESETS[0], []);
+    expect(providerProblem({ ...c, requests_per_minute: 15, context_tokens: 1_000_000 })).toBeNull();
+    expect(providerProblem({ ...c, requests_per_minute: 0 })).toBe("ai.providers.bad_rpm");
+    expect(providerProblem({ ...c, requests_per_minute: Number.NaN })).toBe("ai.providers.bad_rpm");
+    expect(providerProblem({ ...c, context_tokens: 1.5 })).toBe("ai.providers.bad_context");
+    const saved = providerToSave({ ...c, requests_per_minute: null, context_tokens: null });
+    expect("requests_per_minute" in saved || "context_tokens" in saved).toBe(false);
+    expect(providerToSave({ ...c, requests_per_minute: 10 }).requests_per_minute).toBe(10);
+  });
+
+  it("waits count down and end with the next event", () => {
+    let s = startRun(emptyChat(), "q", 3);
+    s = applyEvent(s, { type: "wait", seconds: 23, reason: { type: "pace" } }, 1_000_000);
+    expect(waitText(s.wait, 1_000_000)).toEqual({ key: "ai.wait.pace", args: { seconds: 23 } });
+    expect(waitText(s.wait, 1_000_000 + 10_400)).toEqual({ key: "ai.wait.pace", args: { seconds: 13 } });
+    expect(waitText(s.wait, 1_000_000 + 23_000)).toBeNull();
+    s = applyEvent(s, { type: "wait", seconds: 30, reason: { type: "rate_limited", attempt: 2, of: 3 } }, 0);
+    expect(waitText(s.wait, 0)).toEqual({ key: "ai.wait.rate_limited", args: { seconds: 30, attempt: 2, of: 3 } });
+    s = applyEvent(s, { type: "delta", delta: { type: "text", text: "Hi" } });
+    expect(s.wait).toBeUndefined();
+    s = applyEvent(s, { type: "wait", seconds: 5, reason: { type: "pace" } });
+    s = finishRun(s, null, true);
+    expect(s.wait).toBeUndefined();
+    s = applyEvent(startRun(s, "q2", 4), { type: "trimmed" });
+    expect(s.items[s.items.length - 1]).toMatchObject({ kind: "assistant", trimmed: true });
+  });
+
+  it("rate-limit errors are explained in the user's language, with the details kept", () => {
+    const t = (k: string, a?: Record<string, string | number>) => (a ? `${k}${JSON.stringify(a)}` : k);
+    expect(waitDuration(90)).toEqual({ key: "ai.duration.minutes", args: { count: 2 } });
+    expect(waitDuration(5 * 3600)).toEqual({ key: "ai.duration.hours", args: { count: 5 } });
+    expect(waitDuration(2_657_639)).toEqual({ key: "ai.duration.days", args: { count: 31 } });
+    expect(errorText({ type: "wait_too_long", provider: "Gemini", seconds: 7200 }, t)).toBe(
+      'ai.error.wait_too_long{"provider":"Gemini","wait":"ai.duration.hours{\\"count\\":2}"}',
+    );
+    expect(errorText({ type: "rate_limited", provider: "Groq" }, t)).toBe('ai.error.rate_limited{"provider":"Groq"}');
+    const code = { type: "wait_too_long" as const, provider: "Gemini", seconds: 7200 };
+    const s = finishRun(startRun(emptyChat(), "q", 1), "Gemini asks to wait 7200 s", false, code);
+    const item = s.items[1];
+    expect(item).toMatchObject({ kind: "assistant", errorCode: code, error: "Gemini asks to wait 7200 s" });
+    // Saved with the file and restored.
+    const back = restoreChat(chatToSave(s), 1);
+    expect(back?.items[1]).toMatchObject({ errorCode: code });
   });
 
   it("labels and key detection", () => {

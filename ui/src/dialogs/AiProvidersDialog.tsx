@@ -1,49 +1,69 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import type { Ui } from "../lib/ui";
-import { api, errorMessage } from "../lib/api";
+import { api, errorMessage, type ApiError } from "../lib/api";
 import type { Effort, ProviderConfig, ProvidersInfo } from "../lib/api";
-import { PROVIDER_PRESETS, providerFromPreset, providerProblem } from "../lib/ai";
+import {
+  MAX_CONTEXT_TOKENS,
+  MAX_REQUESTS_PER_MINUTE,
+  PROVIDER_PRESETS,
+  presetLabel,
+  presetOf,
+  providerFromPreset,
+  providerProblem,
+  providerToSave,
+} from "../lib/ai";
 import { Dialog } from "../components/Dialog";
 import "./dialogs.css";
 
 const EFFORTS: Effort[] = ["low", "medium", "high", "xhigh", "max"];
 
+/** A number field of the Advanced area: empty means "not set". */
+const optionalNumber = (text: string): number | null => (text.trim() === "" ? null : Number(text));
+
 /** AI → AI providers: add, edit, test and remove the models the assistant uses. */
-function AiProvidersDialog({ ui, close }: { ui: Ui; close: () => void }) {
+function AiProvidersDialog({ ui, close, startPreset }: { ui: Ui; close: () => void; startPreset?: string }) {
   const t = ui.t;
   const [info, setInfo] = useState<ProvidersInfo | null>(null);
   const [edit, setEdit] = useState<ProviderConfig | null>(null);
   const [isNew, setIsNew] = useState(false);
   const [key, setKey] = useState("");
-  const [preset, setPreset] = useState(PROVIDER_PRESETS[0].key);
+  const [preset, setPreset] = useState(startPreset ?? PROVIDER_PRESETS[0].key);
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [message, setMessage] = useState<{ ok: boolean; text: string; detail?: string } | null>(null);
+  const started = useRef(false);
 
-  useEffect(() => {
-    void api.aiProviders().then(setInfo);
-  }, []);
-
-  const view = edit && info?.providers.find((p) => p.config.id === edit.id);
-  const presetOf = (c: ProviderConfig) =>
-    PROVIDER_PRESETS.find((p) => p.kind === c.kind && (p.base_url ?? null) === (c.base_url ?? null)) ?? null;
-  const models = edit ? presetOf(edit)?.models ?? [] : [];
-  const problem = edit ? providerProblem(edit) : null;
-  const set = (patch: Partial<ProviderConfig>) => setEdit((c) => (c ? { ...c, ...patch } : c));
-
-  const add = () => {
-    const p = PROVIDER_PRESETS.find((x) => x.key === preset) ?? PROVIDER_PRESETS[0];
-    setEdit(providerFromPreset(p, info?.providers.map((v) => v.config.id) ?? []));
+  const add = (key = preset, taken = info?.providers.map((v) => v.config.id) ?? []) => {
+    const p = PROVIDER_PRESETS.find((x) => x.key === key) ?? PROVIDER_PRESETS[0];
+    setEdit(providerFromPreset(p, taken, presetLabel(p, t)));
     setIsNew(true);
     setKey("");
     setMessage(null);
   };
+
+  useEffect(() => {
+    void api.aiProviders().then((i) => {
+      setInfo(i);
+      // Opened to set up a preset (the panel's "no model yet" buttons).
+      if (startPreset && !started.current) {
+        started.current = true;
+        add(startPreset, i.providers.map((v) => v.config.id));
+      }
+    });
+  }, []);
+
+  const view = edit && info?.providers.find((p) => p.config.id === edit.id);
+  const editPreset = edit ? presetOf(edit) : null;
+  const models = editPreset?.models ?? [];
+  const problem = edit ? providerProblem(edit) : null;
+  const set = (patch: Partial<ProviderConfig>) => setEdit((c) => (c ? { ...c, ...patch } : c));
 
   const save = async (andTest: boolean) => {
     if (!edit || problem) return;
     setBusy(true);
     setMessage(null);
     try {
-      const next = await api.aiSaveProvider(edit, key.trim() ? key.trim() : undefined, false);
+      const next = await api.aiSaveProvider(providerToSave(edit), key.trim() ? key.trim() : undefined, false);
       setInfo(next);
       setIsNew(false);
       setKey("");
@@ -54,7 +74,9 @@ function AiProvidersDialog({ ui, close }: { ui: Ui; close: () => void }) {
         setMessage({ ok: true, text: t("ai.providers.saved") });
       }
     } catch (e) {
-      setMessage({ ok: false, text: errorMessage(e) });
+      // A provider that asks to wait for hours: its quota is used up.
+      if ((e as ApiError)?.kind === "ai_wait_too_long") setMessage({ ok: false, text: t("ai.providers.test_wait_too_long"), detail: errorMessage(e) });
+      else setMessage({ ok: false, text: errorMessage(e) });
     } finally {
       setBusy(false);
     }
@@ -118,11 +140,11 @@ function AiProvidersDialog({ ui, close }: { ui: Ui; close: () => void }) {
             <select className="grow" value={preset} onChange={(e) => setPreset(e.target.value)} aria-label={t("ai.providers.kind")}>
               {PROVIDER_PRESETS.map((p) => (
                 <option key={p.key} value={p.key}>
-                  {p.label}
+                  {presetLabel(p, t)}
                 </option>
               ))}
             </select>
-            <button onClick={add}>{t("ai.providers.add")}</button>
+            <button onClick={() => add()}>{t("ai.providers.add")}</button>
           </div>
         </div>
         {edit ? (
@@ -168,7 +190,9 @@ function AiProvidersDialog({ ui, close }: { ui: Ui; close: () => void }) {
                       ? t("ai.providers.key_stored")
                       : keySource === "environment"
                         ? t("ai.providers.key_from_env", { name: edit.key_env ?? "" })
-                        : t("ai.providers.key_placeholder")
+                        : editPreset?.free
+                          ? t("ai.providers.paste_key")
+                          : t("ai.providers.key_placeholder")
                 }
                 onChange={(e) => setKey(e.target.value)}
               />
@@ -177,7 +201,22 @@ function AiProvidersDialog({ ui, close }: { ui: Ui; close: () => void }) {
                   {t("ai.providers.forget_key")}
                 </button>
               )}
+              {editPreset?.keyUrl && keySource !== "keychain" && (
+                <button className="outlined small-btn" onClick={() => void openUrl(editPreset.keyUrl!).catch(() => undefined)}>
+                  {t("ai.providers.get_free_key")}
+                </button>
+              )}
             </div>
+            {editPreset?.free && (
+              <>
+                <span />
+                <div className="pv-hint ai-free-notes">
+                  <div>{t("ai.providers.gemini_steps")}</div>
+                  <div>{t("ai.providers.gemini_no_card")}</div>
+                  <div>{t("ai.providers.gemini_privacy")}</div>
+                </div>
+              </>
+            )}
             <label>{t("ai.providers.key_env")}</label>
             <input
               type="text"
@@ -203,6 +242,35 @@ function AiProvidersDialog({ ui, close }: { ui: Ui; close: () => void }) {
                 </label>
               </>
             )}
+            <details className="ai-advanced">
+              <summary>{t("ai.providers.advanced")}</summary>
+              <div className="form-grid">
+                <label htmlFor="ai-rpm">{t("ai.providers.rpm")}</label>
+                <input
+                  id="ai-rpm"
+                  type="number"
+                  min={1}
+                  max={MAX_REQUESTS_PER_MINUTE}
+                  step={1}
+                  value={edit.requests_per_minute ?? ""}
+                  placeholder={t("ai.providers.rpm_placeholder")}
+                  onChange={(e) => set({ requests_per_minute: optionalNumber(e.target.value) })}
+                />
+                <label htmlFor="ai-context">{t("ai.providers.context")}</label>
+                <input
+                  id="ai-context"
+                  type="number"
+                  min={1}
+                  max={MAX_CONTEXT_TOKENS}
+                  step={1}
+                  value={edit.context_tokens ?? ""}
+                  placeholder={t("ai.providers.context_placeholder")}
+                  onChange={(e) => set({ context_tokens: optionalNumber(e.target.value) })}
+                />
+                <span />
+                <div className="pv-hint">{t("ai.providers.advanced_hint")}</div>
+              </div>
+            </details>
             <span />
             <div className="row">
               <button className="primary" disabled={busy || !!problem} onClick={() => void save(true)}>
@@ -226,6 +294,7 @@ function AiProvidersDialog({ ui, close }: { ui: Ui; close: () => void }) {
             <span />
             <div className={message ? (message.ok ? "muted" : "error-text") : "pv-hint"}>
               {message ? message.text : problem ? t(problem) : busy ? t("status.loading") : t("ai.providers.privacy")}
+              {message?.detail && <div className="muted small">{message.detail}</div>}
             </div>
           </div>
         ) : (
@@ -236,6 +305,7 @@ function AiProvidersDialog({ ui, close }: { ui: Ui; close: () => void }) {
   );
 }
 
-export function openAiProviders(ui: Ui): Promise<void> {
-  return ui.showDialog<void>((close) => <AiProvidersDialog ui={ui} close={() => close(undefined)} />, undefined);
+/** AI → AI providers; `startPreset` opens with a new provider of that preset (e.g. the free Gemini key). */
+export function openAiProviders(ui: Ui, startPreset?: string): Promise<void> {
+  return ui.showDialog<void>((close) => <AiProvidersDialog ui={ui} close={() => close(undefined)} startPreset={startPreset} />, undefined);
 }

@@ -8,7 +8,9 @@ import type { Ui } from "../lib/ui";
 import { api, errorMessage } from "../lib/api";
 import type { ProvidersInfo, TabSummary } from "../lib/api";
 import {
+  FREE_PRESET,
   answerText,
+  errorText,
   looksLikeKey,
   markdownSegments,
   restoredDivider,
@@ -18,6 +20,7 @@ import {
   toolResultSql,
   toolResultTable,
   usageLabel,
+  waitText,
   type AssistantPart,
   type ChatState,
   type ResultTable,
@@ -273,6 +276,26 @@ function Part({ ui, p, actions }: { ui: Ui; p: AssistantPart; actions: AiActions
 
 const NO_ACTIONS: AiActions = { tabs: [], openSql: null, editSql: null };
 
+/** "Next step in 23 s" while the running question waits; ticks each second. */
+function WaitCountdown({ t, chat }: { t: Ui["t"]; chat: ChatState }) {
+  const [now, setNow] = useState(() => Date.now());
+  const wait = chat.wait;
+  useEffect(() => {
+    if (!wait) return;
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [wait]);
+  const text = waitText(wait, now);
+  if (!text) return null;
+  return (
+    <div className="ai-wait muted small" role="status">
+      <span className="ai-spinner" aria-hidden="true" />
+      {t(text.key, text.args)}
+    </div>
+  );
+}
+
 export function AiPanel(props: {
   ui: Ui;
   tabId: number | null;
@@ -283,7 +306,8 @@ export function AiPanel(props: {
   providers: ProvidersInfo | null;
   providerId: string | null;
   onProvider: (id: string) => void;
-  onOpenProviders: () => void;
+  /** Open AI → AI providers; with a preset key, start adding that provider. */
+  onOpenProviders: (preset?: string) => void;
   onConnectClient: () => void;
   onClose: () => void;
   /** The SQL and result buttons; without them, only Copy works. */
@@ -328,7 +352,7 @@ export function AiPanel(props: {
         <button className="icon" title={t("ai.panel.clear")} disabled={running || !chat.items.length} onClick={props.onClear}>
           <Icon name="reset" size={18} />
         </button>
-        <button className="icon" title={t("menu.ai.providers")} onClick={props.onOpenProviders}>
+        <button className="icon" title={t("menu.ai.providers")} onClick={() => props.onOpenProviders()}>
           <Icon name="settings" size={18} />
         </button>
         <button className="icon" title={t("btn.close")} onClick={props.onClose}>
@@ -356,10 +380,12 @@ export function AiPanel(props: {
         {noProviders && (
           <div className="ai-empty col">
             <strong>{t("ai.panel.no_provider_title")}</strong>
-            <div className="pv-hint">{t("ai.panel.no_provider")}</div>
-            <button className="primary" onClick={props.onOpenProviders}>
-              {t("ai.panel.add_provider")}
+            <button className="primary" onClick={() => props.onOpenProviders(FREE_PRESET)}>
+              {t("ai.panel.free_gemini")}
             </button>
+            <div className="pv-hint">{t("ai.panel.free_gemini_hint")}</div>
+            <div className="pv-hint">{t("ai.panel.no_provider")}</div>
+            <button onClick={() => props.onOpenProviders()}>{t("ai.panel.add_provider")}</button>
             <div className="pv-hint">{t("ai.panel.subscription_hint")}</div>
             <button className="text" onClick={props.onConnectClient}>
               {t("menu.ai.connect")}
@@ -384,16 +410,30 @@ export function AiPanel(props: {
             </div>
           ) : (
             <div key={i} className="ai-msg ai-assistant">
+              {item.trimmed && <div className="muted small">{t("ai.panel.trimmed")}</div>}
               {item.parts.map((p, j) => (
                 <Part key={j} ui={ui} p={p} actions={actions} />
               ))}
+              {!item.done && i === chat.items.length - 1 && <WaitCountdown t={t} chat={chat} />}
               {!item.done && <div className="ai-typing" aria-label={t("ai.panel.working")} />}
               {item.stop?.type === "refusal" && <div className="warn-text">{t("ai.panel.refused")}</div>}
               {item.stop?.type === "max_tokens" && <div className="warn-text">{t("ai.panel.max_tokens")}</div>}
               {item.stop?.type === "other" && item.stop.reason === "tool_limit" && (
                 <div className="warn-text">{t("ai.panel.tool_limit")}</div>
               )}
-              {item.error && <div className="error-text">{item.error}</div>}
+              {item.errorCode ? (
+                <div className="ai-error col">
+                  <div className="error-text">{errorText(item.errorCode, t)}</div>
+                  {item.error && <div className="muted small">{item.error}</div>}
+                  <div className="row">
+                    <button className="text small-btn" onClick={() => props.onOpenProviders()}>
+                      {t("menu.ai.providers")}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                item.error && <div className="error-text">{item.error}</div>
+              )}
               {item.cancelled && <div className="muted small">{t("ai.panel.stopped")}</div>}
               {item.done && answerText(item.parts) && (
                 <div className="ai-answer-actions row">

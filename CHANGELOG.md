@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Added
+- **A free start with the AI assistant.** When no model is set up, the assistant offers **Set up a free Gemini key**. Get a key from Google with one click (no payment card), paste it, and ParVu fills in the rest. Note that outside the EU, the UK and Switzerland, Google may use free-tier requests to improve its products.
+- **The assistant copes with rate limits.** When a provider says "too many requests", ParVu waits as long as it asks and tries again, with a countdown in the panel; **Stop** works during the wait. If the provider asks to wait more than 2 minutes (a used-up daily quota), the assistant says so at once instead of hanging.
+- **Requests per minute and context size** for each provider, under **Advanced** in AI providers. ParVu spaces its requests to stay within the limit ("Next step in 23 s"), and leaves the oldest questions out of a long conversation that would no longer fit the model.
+- **Reasoning from more models.** The panel shows the reasoning of models that stream it in the OpenAI format (DeepSeek, gpt-oss, Groq, OpenRouter) under **Thinking**, and no longer shows stray control tokens such as `<|channel|>` in answers.
 - **ParVu in the Windows Package Manager.** Install it with `winget install AzizNadirov.ParVu` and update it with `winget upgrade`.
 
 ### Changed
