@@ -2,19 +2,21 @@
 
 ## [Unreleased]
 
+## [1.0.1]
+
+Easier to install and keep up to date: an APT repository for Ubuntu and Debian, the Snap Store, and WinGet on Windows. The AI assistant gets a free start with a Gemini key and copes with the rate limits of free tiers.
+
 ### Added
 - **A free start with the AI assistant.** When no model is set up, the assistant offers **Set up a free Gemini key**. Get a key from Google with one click (no payment card), paste it, and ParVu fills in the rest. Note that outside the EU, the UK and Switzerland, Google may use free-tier requests to improve its products.
 - **The assistant copes with rate limits.** When a provider says "too many requests", ParVu waits as long as it asks and tries again, with a countdown in the panel; **Stop** works during the wait. If the provider asks to wait more than 2 minutes (a used-up daily quota), the assistant says so at once instead of hanging.
 - **Requests per minute and context size** for each provider, under **Advanced** in AI providers. ParVu spaces its requests to stay within the limit ("Next step in 23 s"), and leaves the oldest questions out of a long conversation that would no longer fit the model.
 - **Reasoning from more models.** The panel shows the reasoning of models that stream it in the OpenAI format (DeepSeek, gpt-oss, Groq, OpenRouter) under **Thinking**, and no longer shows stray control tokens such as `<|channel|>` in answers.
 - **ParVu in the Windows Package Manager.** Install it with `winget install AzizNadirov.ParVu` and update it with `winget upgrade`.
+- **APT repository for Ubuntu and Debian.** Add it once and `sudo apt upgrade` installs new ParVu versions with your other updates. Pre-releases have their own `beta` suite. The repository is signed; setup steps are in [RELEASES.md](RELEASES.md#apt-repository-recommended) and at https://aziznadirov.github.io/ParVu/apt/. `install.sh --apt` sets it up for you.
+- **ParVu in the Snap Store.** On Ubuntu, install ParVu from the App Center or with `sudo snap install parvu` (pre-releases: `--beta`); it updates itself. The snap keeps its own settings in `~/snap/parvu`, opens files in your home folder (and in `/media` and `/mnt` once you allow removable media), and needs `sudo snap connect parvu:password-manager-service` to keep AI keys in the keychain. See [RELEASES.md](RELEASES.md#snap-ubuntu-app-center).
 
 ### Changed
 - **A smaller Linux package.** The `.deb` is now compressed with xz, like the pre-releases already were: about 25 MB to download instead of 37 MB.
-
-### Added
-- **APT repository for Ubuntu and Debian.** Add it once and `sudo apt upgrade` installs new ParVu versions with your other updates. Pre-releases have their own `beta` suite. The repository is signed; setup steps are in [RELEASES.md](RELEASES.md#apt-repository-recommended) and at https://aziznadirov.github.io/ParVu/apt/. `install.sh --apt` sets it up for you.
-- **ParVu in the Snap Store.** On Ubuntu, install ParVu from the App Center or with `sudo snap install parvu` (pre-releases: `--beta`); it updates itself. The snap keeps its own settings in `~/snap/parvu`, opens files in your home folder (and in `/media` and `/mnt` once you allow removable media), and needs `sudo snap connect parvu:password-manager-service` to keep AI keys in the keychain. See [RELEASES.md](RELEASES.md#snap-ubuntu-app-center).
 
 ## [1.0.0]
 
