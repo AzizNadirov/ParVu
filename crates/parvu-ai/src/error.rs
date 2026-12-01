@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -5,6 +7,16 @@ pub enum AiError {
     /// The provider answered with an error status.
     #[error("{provider} error ({status}): {message}")]
     Api { provider: String, status: u16, message: String },
+    /// The provider refused the request for now (HTTP 429). `retry_after`
+    /// is how long it asked to wait (`Retry-After`, or Gemini's
+    /// `RetryInfo.retryDelay`), if it said.
+    #[error("{provider} rate limit (429): {message}")]
+    RateLimited { provider: String, message: String, retry_after: Option<Duration> },
+    /// The provider asked to wait longer than ParVu waits on its own
+    /// ([`crate::provider::MAX_RETRY_WAIT`]): usually a daily or monthly
+    /// quota.
+    #[error("{provider} asks to wait {} s before the next request: {message}", wait.as_secs())]
+    WaitTooLong { provider: String, wait: Duration, message: String },
     /// The provider could not be reached.
     #[error("could not reach {provider}: {message}")]
     Network { provider: String, message: String },
@@ -20,7 +32,7 @@ impl AiError {
     pub fn retryable(&self) -> bool {
         match self {
             AiError::Api { status, .. } => matches!(status, 408 | 409 | 429 | 500..=599),
-            AiError::Network { .. } => true,
+            AiError::RateLimited { .. } | AiError::Network { .. } => true,
             _ => false,
         }
     }

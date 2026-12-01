@@ -2,7 +2,7 @@
 // backend's streamed events into a transcript.
 // @ts-ignore -- marked 4 ships no type declarations
 import { marked } from "marked";
-import type { AgentEvent, AiStop, AiUsage, Cell, ProviderConfig, SavedDisplay } from "./api";
+import type { AgentEvent, AiErrorCode, AiStop, AiUsage, AiWaitReason, Cell, ProviderConfig, SavedDisplay } from "./api";
 import { formatRows } from "./copy";
 
 export interface ProviderPreset {
@@ -14,12 +14,34 @@ export interface ProviderPreset {
   /** Suggested model ids (empty: the user types one). */
   models: string[];
   needsKey: boolean;
+  /** Translation key of the label, when it isn't a plain product name. */
+  labelKey?: string;
+  /** Where to get a key (the dialog's "Get a free key" button). */
+  keyUrl?: string;
+  /** A free tier with its own setup wording in the providers dialog. */
+  free?: boolean;
 }
 
+export const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
+/** The preset offered first when no model is set up. */
+export const FREE_PRESET = "gemini-free";
+
 export const PROVIDER_PRESETS: ProviderPreset[] = [
+  {
+    key: FREE_PRESET,
+    label: "Google Gemini (free key)",
+    labelKey: "ai.preset.gemini_free",
+    kind: "open_ai_compatible",
+    base_url: GEMINI_BASE_URL,
+    key_env: "GEMINI_API_KEY",
+    models: ["gemini-3.5-flash-lite"],
+    needsKey: true,
+    keyUrl: "https://aistudio.google.com/app/apikey",
+    free: true,
+  },
   { key: "anthropic", label: "Anthropic (Claude)", kind: "anthropic", base_url: null, key_env: "ANTHROPIC_API_KEY", models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"], needsKey: true },
   { key: "openai", label: "OpenAI", kind: "open_ai_compatible", base_url: "https://api.openai.com/v1", key_env: "OPENAI_API_KEY", models: [], needsKey: true },
-  { key: "gemini", label: "Google Gemini", kind: "open_ai_compatible", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", key_env: "GEMINI_API_KEY", models: [], needsKey: true },
+  { key: "gemini", label: "Google Gemini", kind: "open_ai_compatible", base_url: GEMINI_BASE_URL, key_env: "GEMINI_API_KEY", models: [], needsKey: true },
   { key: "openrouter", label: "OpenRouter", kind: "open_ai_compatible", base_url: "https://openrouter.ai/api/v1", key_env: "OPENROUTER_API_KEY", models: [], needsKey: true },
   { key: "groq", label: "Groq", kind: "open_ai_compatible", base_url: "https://api.groq.com/openai/v1", key_env: "GROQ_API_KEY", models: [], needsKey: true },
   { key: "ollama", label: "Ollama (local)", kind: "open_ai_compatible", base_url: "http://localhost:11434/v1", key_env: null, models: [], needsKey: false },
@@ -27,14 +49,24 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   { key: "custom", label: "Other (OpenAI-compatible)", kind: "open_ai_compatible", base_url: "", key_env: null, models: [], needsKey: false },
 ];
 
+/** A preset's label in the user's language. */
+export function presetLabel(p: ProviderPreset, t: (key: string) => string): string {
+  return p.labelKey ? t(p.labelKey) : p.label;
+}
+
+/** The preset a saved provider came from, by its endpoint (Gemini: the free-key preset, whose setup help fits any Gemini key). */
+export function presetOf(c: ProviderConfig): ProviderPreset | null {
+  return PROVIDER_PRESETS.find((p) => p.kind === c.kind && (p.base_url ?? null) === (c.base_url ?? null)) ?? null;
+}
+
 /** A new provider config from a preset, with an id not in `taken`. */
-export function providerFromPreset(p: ProviderPreset, taken: string[]): ProviderConfig {
+export function providerFromPreset(p: ProviderPreset, taken: string[], label?: string): ProviderConfig {
   let id = p.key;
   for (let n = 2; taken.includes(id); n++) id = `${p.key}-${n}`;
   return {
     id,
     kind: p.kind,
-    display_name: p.label,
+    display_name: label ?? p.label,
     model: p.models[0] ?? "",
     base_url: p.base_url,
     key_env: p.key_env,
@@ -45,12 +77,38 @@ export function providerFromPreset(p: ProviderPreset, taken: string[]): Provider
   };
 }
 
+/**
+ * An optional whole number typed in the Advanced fields: `null` when empty,
+ * `undefined` when it isn't a whole number from 1 to `max`.
+ */
+export function parseOptionalCount(text: string, max: number): number | null | undefined {
+  const s = text.trim();
+  if (!s) return null;
+  if (!/^\d+$/.test(s)) return undefined;
+  const n = Number(s);
+  return n >= 1 && n <= max ? n : undefined;
+}
+
+export const MAX_REQUESTS_PER_MINUTE = 10_000;
+export const MAX_CONTEXT_TOKENS = 10_000_000;
+
 /** What a provider config still needs before it can be saved. */
 export function providerProblem(c: ProviderConfig): string | null {
   if (!/^[A-Za-z0-9_-]+$/.test(c.id)) return "ai.providers.bad_id";
   if (!c.model.trim()) return "ai.providers.need_model";
   if (c.kind === "open_ai_compatible" && !(c.base_url ?? "").trim()) return "ai.providers.need_url";
+  const bad = (v: number | null | undefined, max: number) => v != null && (!Number.isInteger(v) || v < 1 || v > max);
+  if (bad(c.requests_per_minute, MAX_REQUESTS_PER_MINUTE)) return "ai.providers.bad_rpm";
+  if (bad(c.context_tokens, MAX_CONTEXT_TOKENS)) return "ai.providers.bad_context";
   return null;
+}
+
+/** The config to save: empty Advanced fields are left out, so the file keeps its old shape. */
+export function providerToSave(c: ProviderConfig): ProviderConfig {
+  const out = { ...c };
+  if (out.requests_per_minute == null) delete out.requests_per_minute;
+  if (out.context_tokens == null) delete out.context_tokens;
+  return out;
 }
 
 // ---------- transcript ----------
@@ -63,7 +121,25 @@ export type AssistantPart =
 
 export type ChatItem =
   | { kind: "user"; text: string }
-  | { kind: "assistant"; parts: AssistantPart[]; done: boolean; stop?: AiStop; error?: string; cancelled?: boolean };
+  | {
+      kind: "assistant";
+      parts: AssistantPart[];
+      done: boolean;
+      stop?: AiStop;
+      /** The error's details (English). */
+      error?: string;
+      /** An error the panel explains in the user's language. */
+      errorCode?: AiErrorCode;
+      cancelled?: boolean;
+      /** Older questions were left out to fit the model's context window. */
+      trimmed?: boolean;
+    };
+
+/** A wait before the next request, until `until` (ms since the epoch). */
+export interface ChatWait {
+  until: number;
+  reason: AiWaitReason;
+}
 
 export interface ChatState {
   items: ChatItem[];
@@ -74,6 +150,8 @@ export interface ChatState {
   cost: number | null;
   /** The first `count` items came back from the file's saved conversation. */
   restored?: { count: number; updatedMs: number };
+  /** The running question waits before its next request (pacing, a rate limit). */
+  wait?: ChatWait;
 }
 
 export const emptyChat = (): ChatState => ({
@@ -107,9 +185,13 @@ function appendText(parts: AssistantPart[], type: "text" | "thinking", text: str
   return [...parts, { type, text }];
 }
 
-/** Apply one streamed event to the running reply. */
-export function applyEvent(s: ChatState, ev: AgentEvent): ChatState {
+/** Apply one streamed event to the running reply (`now`: ms since the epoch). */
+export function applyEvent(s: ChatState, ev: AgentEvent, now: number = Date.now()): ChatState {
+  if (ev.type === "wait") return { ...s, wait: { until: now + ev.seconds * 1000, reason: ev.reason } };
+  if (s.wait) s = { ...s, wait: undefined };
   switch (ev.type) {
+    case "trimmed":
+      return updateLast(s, (a) => ({ ...a, trimmed: true }));
     case "delta": {
       const d = ev.delta;
       if (d.type === "text" || d.type === "thinking") return updateLast(s, (a) => ({ ...a, parts: appendText(a.parts, d.type, d.text) }));
@@ -148,11 +230,50 @@ export function applyEvent(s: ChatState, ev: AgentEvent): ChatState {
 }
 
 /** The run ended (normally, with an error, or cancelled). */
-export function finishRun(s: ChatState, error: string | null, cancelled: boolean): ChatState {
+export function finishRun(s: ChatState, error: string | null, cancelled: boolean, errorCode?: AiErrorCode | null): ChatState {
   return {
-    ...updateLast(s, (a) => ({ ...a, done: true, error: error ?? undefined, cancelled: cancelled || undefined })),
+    ...updateLast(s, (a) => ({
+      ...a,
+      done: true,
+      error: error ?? undefined,
+      errorCode: errorCode ?? undefined,
+      cancelled: cancelled || undefined,
+    })),
     runId: null,
+    wait: undefined,
   };
+}
+
+/** A translation key and its arguments. */
+export interface UiText {
+  key: string;
+  args?: Record<string, string | number>;
+}
+
+/** The countdown of a wait: "Next step in 23 s", or null once it is over. */
+export function waitText(wait: ChatWait | undefined, now: number): UiText | null {
+  if (!wait) return null;
+  const seconds = Math.max(0, Math.ceil((wait.until - now) / 1000));
+  if (seconds === 0) return null;
+  if (wait.reason.type === "rate_limited")
+    return { key: "ai.wait.rate_limited", args: { seconds, attempt: wait.reason.attempt, of: wait.reason.of } };
+  return { key: "ai.wait.pace", args: { seconds } };
+}
+
+/** "an hour", "3 min": how long a provider asks to wait, for the error message. */
+export function waitDuration(seconds: number): UiText {
+  if (seconds >= 2 * 86400) return { key: "ai.duration.days", args: { count: Math.round(seconds / 86400) } };
+  if (seconds >= 2 * 3600) return { key: "ai.duration.hours", args: { count: Math.round(seconds / 3600) } };
+  return { key: "ai.duration.minutes", args: { count: Math.max(1, Math.round(seconds / 60)) } };
+}
+
+/** The panel's message for an error it explains. */
+export function errorText(code: AiErrorCode, t: (key: string, args?: Record<string, string | number>) => string): string {
+  if (code.type === "wait_too_long") {
+    const d = waitDuration(code.seconds);
+    return t("ai.error.wait_too_long", { provider: code.provider, wait: t(d.key, d.args) });
+  }
+  return t("ai.error.rate_limited", { provider: code.provider });
 }
 
 // ---------- saved conversations (per file, ai_assistant.rs `ai_save_chat`)
@@ -197,6 +318,9 @@ function restoreItem(it: unknown): ChatItem | null {
   const item: Extract<ChatItem, { kind: "assistant" }> = { kind: "assistant", parts, done: true };
   if (isObj(it.stop) && typeof it.stop.type === "string") item.stop = it.stop as AiStop;
   if (typeof it.error === "string") item.error = it.error;
+  if (isObj(it.errorCode) && (it.errorCode.type === "wait_too_long" || it.errorCode.type === "rate_limited") && typeof it.errorCode.provider === "string")
+    item.errorCode = { ...it.errorCode, seconds: num(it.errorCode.seconds) } as AiErrorCode;
+  if (it.trimmed === true) item.trimmed = true;
   // Saved while running: it can't go on.
   if (it.cancelled === true || it.done !== true) item.cancelled = true;
   return item;

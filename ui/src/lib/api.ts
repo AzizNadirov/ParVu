@@ -891,6 +891,10 @@ export interface ProviderConfig {
   effort: Effort;
   server_fallback: boolean;
   request_timeout_s: number;
+  /** Requests per minute ParVu stays within (free tiers); absent: no pacing. */
+  requests_per_minute?: number | null;
+  /** The model's context window in tokens; absent: known models only. */
+  context_tokens?: number | null;
 }
 
 export interface ProviderView {
@@ -930,7 +934,17 @@ export type AgentEvent =
   | { type: "tool_call"; id: string; name: string; input: unknown }
   | { type: "tool_result"; id: string; preview: string; is_error: boolean }
   | { type: "usage"; usage: AiUsage; model: string; cost_usd: number | null }
+  | { type: "wait"; seconds: number; reason: AiWaitReason }
+  | { type: "trimmed" }
   | { type: "done"; stop: AiStop };
+
+/** Why the assistant waits before its next request. */
+export type AiWaitReason = { type: "pace" } | { type: "rate_limited"; attempt: number; of: number };
+
+/** Errors the AI panel explains itself (ai_assistant.rs `ErrorCode`). */
+export type AiErrorCode =
+  | { type: "wait_too_long"; provider: string; seconds: number }
+  | { type: "rate_limited"; provider: string };
 
 /** A chat transcript as saved with the file (lib/ai.ts `chatToSave`). */
 export interface SavedDisplay {
@@ -957,7 +971,9 @@ export interface AiRunEvent {
 export interface AiRunFinished {
   run_id: number;
   tab_id: number | null;
+  /** Details, in English. */
   error: string | null;
+  error_code?: AiErrorCode | null;
   cancelled: boolean;
 }
 

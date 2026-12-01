@@ -14,11 +14,11 @@
 //! never leave a broken file. A file that doesn't parse, or comes from a
 //! newer ParVu, is ignored.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parvu_ai::types::{Block, Role};
+pub use parvu_ai::history::repair_history;
+use parvu_ai::history::turn_starts as history_turns;
 use parvu_ai::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -208,85 +208,6 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 
 // ---------------------------------------------------------------- repair and cap
 
-fn tool_use_ids(m: &Message) -> Vec<&str> {
-    m.content
-        .iter()
-        .filter_map(|b| match b {
-            Block::ToolUse { id, .. } => Some(id.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn tool_result_ids(m: &Message) -> Vec<&str> {
-    m.content
-        .iter()
-        .filter_map(|b| match b {
-            Block::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Make a history safe to send again. Providers reject a tool call without
-/// its result (and a result without its call): the history is cut at the
-/// first such call. An answer cut off mid tool call keeps its text, without
-/// the call. It then ends with an answer, never with an unanswered question.
-pub fn repair_history(history: &mut Vec<Message>) {
-    let mut i = 0;
-    let mut cut: Option<(usize, bool)> = None; // (index, strip its tool calls and keep it)
-    while i < history.len() {
-        let m = &history[i];
-        match m.role {
-            Role::User => {
-                if !tool_result_ids(m).is_empty() {
-                    // A result whose call isn't right before it.
-                    cut = Some((i, false));
-                    break;
-                }
-                i += 1;
-            }
-            Role::Assistant => {
-                let uses: HashSet<&str> = tool_use_ids(m).into_iter().collect();
-                if uses.is_empty() {
-                    i += 1;
-                    continue;
-                }
-                let answered = history.get(i + 1).is_some_and(|next| {
-                    next.role == Role::User && tool_result_ids(next).into_iter().collect::<HashSet<_>>() == uses
-                });
-                if !answered {
-                    cut = Some((i, true));
-                    break;
-                }
-                i += 2;
-            }
-        }
-    }
-    if let Some((at, keep)) = cut {
-        history.truncate(if keep { at + 1 } else { at });
-        if keep && let Some(last) = history.last_mut() {
-            last.content.retain(|b| !matches!(b, Block::ToolUse { .. }));
-            if !last.content.iter().any(|b| matches!(b, Block::Text { text } if !text.trim().is_empty())) {
-                history.pop();
-            }
-        }
-    }
-    while history.last().is_some_and(|m| m.role == Role::User) {
-        history.pop();
-    }
-}
-
-/// Where each question starts in the history: a user message with text (a
-/// message of tool results continues the turn before it).
-fn history_turns(h: &[Message]) -> Vec<usize> {
-    h.iter()
-        .enumerate()
-        .filter(|(_, m)| m.role == Role::User && m.content.iter().any(|b| matches!(b, Block::Text { .. })))
-        .map(|(i, _)| i)
-        .collect()
-}
-
 /// Where each question starts in the transcript: an item `{"kind": "user"}`.
 fn display_turns(items: &[Value]) -> Vec<usize> {
     items.iter().enumerate().filter(|(_, it)| it.get("kind").and_then(Value::as_str) == Some("user")).map(|(i, _)| i).collect()
@@ -343,6 +264,7 @@ pub fn cap(chat: &mut SavedChat, max_turns: usize, max_bytes: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parvu_ai::types::{Block, Role};
     use serde_json::json;
 
     fn user(text: &str) -> Message {
@@ -496,7 +418,7 @@ mod tests {
         store.save(&k, SavedChat::new(&k, h, display_for(2), None, None)).unwrap();
         let back = store.load(&k).unwrap();
         assert!(paired(&back.history));
-        assert!(back.history.iter().all(|m| tool_use_ids(m).is_empty() || m.content.len() > 1));
+        assert!(back.history.iter().all(|m| !m.content.iter().any(|b| matches!(b, Block::ToolUse { .. })) || m.content.len() > 1));
     }
 
     #[test]
