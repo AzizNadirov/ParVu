@@ -612,3 +612,20 @@ fn search_crosses_windows_both_ways() {
     }
     assert_eq!(back, [299999, 196608, 65536, 65535, 5]);
 }
+
+#[test]
+fn shows_timestamps_with_named_time_zones() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("tz.parquet");
+    let ws = Workspace::new(100, None).unwrap();
+    ws.connection()
+        .execute_batch(&format!(
+            "SET TimeZone = 'UTC'; COPY (SELECT TIMESTAMPTZ '2026-08-01 10:20:30+00' AS ts) TO '{}' (FORMAT PARQUET)",
+            path.display()
+        ))
+        .unwrap();
+    let mut ws = Workspace::new(100, None).unwrap();
+    let id = ws.open(&path).unwrap();
+    let v = cell(&ws, id, 0, 0, 0).unwrap();
+    assert!(v.starts_with("2026-08-01"), "{v}");
+}
